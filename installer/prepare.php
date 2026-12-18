@@ -3,10 +3,6 @@ declare(strict_types=1);
 
 use pocketmine\world\generator\vanilla\VanillaDataFetcher;
 
-$archive = new Phar("RyzeMP.phar");
-if(isset($archive["src/world/generator/vanilla/VanillaWorldgenSetup.php"])){
-    exit(42);
-}
 require "phar://" . getcwd() . "/RyzeMP.phar/vendor/autoload.php";
 if(!class_exists(VanillaDataFetcher::class)){
     throw new RuntimeException("El PHAR no incluye un preparador Vanilla compatible.");

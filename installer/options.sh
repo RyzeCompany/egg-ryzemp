@@ -99,7 +99,7 @@ fi
 case ${RYZEMP_GENERATOR:-config} in
   config) ;;
   normal) args+=(--level-type=normal) ;;
-  vanilla) args+=(--level-type=vanilla); export RYZEMP_VANILLA_WORLDGEN=true ;;
+  vanilla) args+=(--level-type=vanilla) ;;
   *) fail 'Generador invalido' ;;
 esac
 case ${RYZEMP_DIMENSIONS:-config} in

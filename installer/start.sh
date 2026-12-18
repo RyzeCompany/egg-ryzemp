@@ -146,19 +146,42 @@ if ! ./bin/php7/bin/php "${jit_php_args[@]}" -r '
   exit 1
 fi
 fi
-if [[ ${RYZEMP_VANILLA_WORLDGEN:-false} == true ]]; then
-  [[ ${RYZEMP_GENERATOR:-config} != normal ]] || fail 'No combines normal con la preparacion Vanilla.'
+# The Vanilla data fetcher is already part of RyzeMP: it prepares the
+# Java worldgen cache automatically when a Vanilla world is created or loaded.
+# Do not execute the removed Vanilla preparation CLI or require its old PHP class.
+# New RyzeMP builds consume RYZEMP_VANILLA_WORLDGEN on startup to provision a
+# separate, safe Vanilla world; older releases (including beta.6) may not.
+case "${RYZEMP_VANILLA_WORLDGEN:-false}" in
+  true)
+    if ./bin/php7/bin/php "${jit_php_args[@]}" -r '
+      try {
+        $phar = new Phar("RyzeMP.phar");
+        if (!isset($phar["src/Server.php"]) ||
+            !str_contains($phar["src/Server.php"]->getContent(), "world_vanilla_auto")) exit(1);
+      } catch (Throwable $e) { exit(1); }
+    ' >/dev/null 2>&1; then
+      echo '[RyzeMP] Vanilla auto habilitado: RyzeMP preparara los datos y creara un mundo nuevo cuando sea necesario. Mundos actuales intactos.'
+    else
+      echo '[RyzeMP] Aviso: el PHAR instalado es anterior a la creacion automatica de mundos Vanilla del Egg. Se iniciara normalmente; la opcion no creara un mundo adicional hasta publicar una version compatible.' >&2
+    fi
+    ;;
+  false)
+    ;;
+  *)
+    echo '[RyzeMP] RYZEMP_VANILLA_WORLDGEN debe ser true o false.' >&2
+    exit 1
+    ;;
+esac
+
+# Explicit generator selection requires verified data before creating terrain.
+if [[ ${RYZEMP_GENERATOR:-config} == vanilla ]]; then
   command -v tar >/dev/null || fail 'Se necesita tar para preparar Vanilla.'
   code=0
   ./bin/php7/bin/php "${jit_php_args[@]}" -d "memory_limit=${prepare}M" -d "sys_temp_dir=$TMPDIR" <<'RYZEMP_PREPARE' || code=$?
 @@PREPARE@@
 RYZEMP_PREPARE
-  if [[ $code == 42 ]]; then
-    ./bin/php7/bin/php "${jit_php_args[@]}" -d "memory_limit=${prepare}M" -d "sys_temp_dir=$TMPDIR" ./RyzeMP.phar --prepare-vanilla-worldgen
-  elif [[ $code != 0 ]]; then
+  if [[ $code != 0 ]]; then
     fail 'Preparacion Vanilla fallida. Arranque cancelado para proteger el mundo.'
-  elif [[ ${RYZEMP_GENERATOR:-config} == config ]]; then
-    args+=(--level-type=vanilla)
   fi
 fi
 @@BRIDGE@@
