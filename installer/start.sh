@@ -7,6 +7,9 @@ if [[ -d bin/ryzemp/update-transaction || -d .ryzemp-update-transaction ]]; then
   exit 1
 fi
 
+@@OPTIONS@@
+@@BOOT@@
+
 if [[ ! -x ./bin/php7/bin/php ]]; then
   echo '[RyzeMP] Falta el PHP de PocketMine. Reinstala este Egg.' >&2
   exit 1
@@ -38,13 +41,16 @@ fi
 # El Egg configura Go exclusivamente desde el binario aprobado de su
 # release. No heredar valores manuales que apunten a otra version.
 unset RYZEMP_VANILLAGEN_BINARY RYZEMP_VANILLAGEN_SHA256 RYZEMP_VANILLAGEN_STAGE RYZEMP_NETHERNET_BINARY
-# The Egg pins RyzeVanillaGen independently from the RyzeMP PHAR release.
-# Missing Go is a failed installation, not a reason to silently leave an empty directory.
-if [[ ! -d bin/ryzemp/vanillagen || ! -f bin/ryzemp/vanillagen/vanillagen-linux-amd64 ]]; then
-  echo '[RyzeMP] Falta RyzeVanillaGen v0.1.0. Reinstala el Egg para descargar su release oficial.' >&2
-  exit 1
+if [[ $engine != php && -L bin/ryzemp/vanillagen/vanillagen-linux-amd64 ]]; then
+  fail 'Se rechazo el enlace simbolico de Go.'
 fi
-if [[ -d bin/ryzemp/vanillagen ]]; then
+if [[ $engine == php ]]; then
+  echo '[RyzeMP] Motor PHP seleccionado.'
+elif [[ ! -f bin/ryzemp/vanillagen/vanillagen-linux-amd64 ]]; then
+  [[ $engine == auto ]] || fail 'Falta RyzeVanillaGen. Reinstala el Egg.'
+  args+=(--chunk-generation.vanilla-native.enabled=false)
+  echo '[RyzeMP] Go ausente. Se solicita el motor PHP.'
+elif [[ -d bin/ryzemp/vanillagen ]]; then
   if [[ -f bin/ryzemp/vanillagen/vanillagen-linux-amd64 && ! -L bin/ryzemp/vanillagen/vanillagen-linux-amd64 &&
         ! -x bin/ryzemp/vanillagen/vanillagen-linux-amd64 && -s bin/ryzemp/vanillagen/SHA256SUMS ]]; then
     # Files/SFTP uploads sometimes drop the executable bit. Verify before chmod.
@@ -72,18 +78,27 @@ if [[ -d bin/ryzemp/vanillagen ]]; then
 fi
 
 # Cargar la biblioteca nativa desde su directorio separado del PHAR.
+if [[ $transport != raknet ]]; then
 if [[ ! -s ./bin/ryzemp/ryzertc/ryzertc.so || ! -s ./bin/ryzemp/ryzertc/lib/libdatachannel.so.0.24 ]]; then
   echo '[RyzeMP] Falta RyzeRTC. Reinstala el Egg para descargar la release oficial.' >&2
   exit 1
 fi
 export LD_LIBRARY_PATH="/home/container/bin/ryzemp/ryzertc/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
+fi
 # The Egg loads only the official verified RyzeRTC extension for NetherNet.
 # No external pm-nethernet process, no duplicate UDP listener or public port.
 # El mismo php.ini sera utilizado por los procesos hijos, incluido ConsoleReader.
 export PHPRC=/home/container/bin/php7/bin
 mkdir -p ./tmp
 export TMPDIR=/home/container/tmp
+if [[ $transport == raknet ]]; then
+  # Preserve the installed ini for subsequent NetherNet starts.
+  [[ ! -L "$TMPDIR/ryze-raknet" && ! -L "$TMPDIR/ryze-raknet/php.ini" ]] || fail 'Ruta PHP invalida.'
+  mkdir -p "$TMPDIR/ryze-raknet"
+  sed '/^[[:space:]]*extension[[:space:]]*=.*ryzertc/d' "$php_ini" > "$TMPDIR/ryze-raknet/php.ini"
+  export PHPRC="$TMPDIR/ryze-raknet"
+fi
 
 # Comprobar la carga real de OPCache en el contenedor de ejecucion.
 if ! ./bin/php7/bin/php -r 'if(!extension_loaded("Zend OPcache")){fwrite(STDERR, "[RyzeMP] Zend OPcache no se cargo. Comprueba php.ini y opcache.so.\n"); exit(1);}' ; then
@@ -97,12 +112,12 @@ fi
 jit_php_args=(-d opcache.enable_cli=1)
 case "${RYZEMP_PHP_JIT:-true}" in
   true)
-    jit_php_args+=(-d opcache.jit_buffer_size=64M -d opcache.jit=tracing)
+    jit_php_args+=(-d "opcache.jit_buffer_size=${jit}M" -d opcache.jit=tracing)
     if ./bin/php7/bin/php "${jit_php_args[@]}" -r '
       $status = function_exists("opcache_get_status") ? opcache_get_status(false) : false;
       if (!is_array($status) || ($status["jit"]["on"] ?? false) !== true) exit(1);
     ' >/dev/null 2>&1; then
-      echo '[RyzeMP] PHP JIT activo (tracing, 64M) para el proceso del servidor.'
+      echo "[RyzeMP] PHP JIT activo (tracing, ${jit}M) para el proceso del servidor."
     else
       echo '[RyzeMP] Aviso: PHP JIT no se pudo inicializar; se continuara sin JIT.' >&2
       jit_php_args=(-d opcache.enable_cli=1 -d opcache.jit_buffer_size=0 -d opcache.jit=disable)
@@ -118,6 +133,7 @@ case "${RYZEMP_PHP_JIT:-true}" in
     ;;
 esac
 
+if [[ $transport != raknet ]]; then
 # Verificar carga real del modulo bajo el mismo php.ini y las mismas librerias.
 if ! ./bin/php7/bin/php "${jit_php_args[@]}" -r '
   if (!extension_loaded("ryzertc") || !class_exists("RyzeRTC\\Runtime") || RyzeRTC\Runtime::apiVersion() < 2) {
@@ -128,6 +144,7 @@ if ! ./bin/php7/bin/php "${jit_php_args[@]}" -r '
 '; then
   echo '[RyzeMP] Arranque detenido: RyzeRTC no esta disponible.' >&2
   exit 1
+fi
 fi
 # The Vanilla data fetcher is already part of RyzeMP: it prepares the
 # Java worldgen cache automatically when a Vanilla world is created or loaded.
@@ -155,5 +172,19 @@ case "${RYZEMP_VANILLA_WORLDGEN:-false}" in
     exit 1
     ;;
 esac
+
+# Explicit generator selection requires verified data before creating terrain.
+if [[ ${RYZEMP_GENERATOR:-config} == vanilla ]]; then
+  command -v tar >/dev/null || fail 'Se necesita tar para preparar Vanilla.'
+  code=0
+  ./bin/php7/bin/php "${jit_php_args[@]}" -d "memory_limit=${prepare}M" -d "sys_temp_dir=$TMPDIR" <<'RYZEMP_PREPARE' || code=$?
+@@PREPARE@@
+RYZEMP_PREPARE
+  if [[ $code != 0 ]]; then
+    fail 'Preparacion Vanilla fallida. Arranque cancelado para proteger el mundo.'
+  fi
+fi
+@@BRIDGE@@
+
 echo '[RyzeMP] Red: publica TCP y UDP en la misma asignacion server-port. El Egg no abre el firewall de Wings.'
-exec ./bin/php7/bin/php "${jit_php_args[@]}" -d "sys_temp_dir=$TMPDIR" ./RyzeMP.phar --no-wizard --enable-ansi --settings.enable-dev-builds=1
+exec ./bin/php7/bin/php "${jit_php_args[@]}" -d "sys_temp_dir=$TMPDIR" ./RyzeMP.phar --no-wizard --enable-ansi --settings.enable-dev-builds=1 "${args[@]}"
