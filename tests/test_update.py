@@ -120,6 +120,78 @@ class UpdaterTests(unittest.TestCase):
         return {p.relative_to(self.root).as_posix(): p.read_bytes() for p in self.root.rglob('*')
             if p.is_file() and p.name not in ('.ryzemp-update.lock', 'update.lock')}
 
+    def runtime(self, rollback=0):
+        return updater.update(self.root, self.root / 'bin/php7', self.root / 'start-ryzemp.sh',
+                              'pruebas', runtime=True, rollback=rollback)
+
+    def test_explicit_tag_and_unknown_tag(self):
+        self.install()
+        with mock.patch.dict(updater.os.environ, RYZEMP_VERSION='old'):
+            self.assertEqual(self.install()['release'], 'old')
+        with mock.patch.dict(updater.os.environ, RYZEMP_VERSION='missing'):
+            with self.assertRaises(updater.UpdateError):
+                self.install()
+        self.assertEqual((self.root / 'RyzeMP.phar').read_bytes(), b'PHAR-old')
+
+    def test_dev_requires_explicit_dev_tag(self):
+        with self.assertRaises(updater.UpdateError):
+            self.install('desarrollo')
+        self.release('v1.0.0-dev.1', 21)
+        self.assertEqual(self.install('desarrollo')['release'], 'v1.0.0-dev.1')
+
+    def test_auto_upgrade_restore_and_protection(self):
+        self.install()
+        pending = self.root / updater.RUNTIME_ROOT / 'pending.json'
+        self.assertFalse(pending.exists())
+        self.runtime()
+        self.assertFalse(pending.exists())
+        self.release('next', 21)
+        self.runtime()
+        self.assertEqual(json.loads(pending.read_text()), 'next')
+        self.assertEqual(self.runtime(1)['release'], 'new')
+        self.assertEqual((self.root / 'RyzeMP.phar').read_bytes(), b'PHAR-new')
+        self.assertEqual((self.root / 'worlds/world/level.dat').read_bytes(), b'world')
+        (self.root / 'RyzeMP.phar').write_bytes(b'custom')
+        with self.assertRaisesRegex(updater.UpdateError, 'personalizado'):
+            self.runtime()
+
+    def test_php_policy(self):
+        self.install()
+        self.release('next', 22, php_runtime={'tag': 'pm5-php-8.4-latest',
+                     'asset': 'PHP-8.4-Linux-x86_64-PM5.tar.gz', 'sha256': 'a' * 64})
+        with self.assertRaisesRegex(updater.UpdateError, 'PHP requiere'):
+            self.runtime()
+        with mock.patch.dict(updater.os.environ, RYZEMP_UPDATE_PHP='auto'), \
+             mock.patch.object(updater, 'php_package', return_value=self.php) as package:
+            self.runtime()
+            package.assert_called_once()
+
+    def test_go_manifest_and_lock(self):
+        self.install()
+        go = {'repo': updater.GO_REPO, 'tag': 'v0.1.1', 'asset': updater.GO_FILENAME, 'protocol': 7,
+              'algorithm': 4, 'stage': 'full', 'sha256': checksum(b'go-next')}
+        self.release('next', 22, schema=2, vanillagen=go)
+        self.downloads[updater.asset_url(go['repo'], go['tag'], go['asset'])] = b'go-next'
+        with mock.patch.dict(updater.os.environ, RYZEMP_UPDATE_GO='manual'):
+            with self.assertRaisesRegex(updater.UpdateError, 'vanillagen'):
+                self.runtime()
+        self.assertEqual(self.runtime()['vanillagen'], go)
+        self.assertEqual(self.validate_go.call_args.args[1], 'v0.1.1')
+
+    @mock.patch.dict(updater.os.environ, RYZEMP_BACKUPS='2')
+    def test_rotate_and_reject_bad_restore(self):
+        self.install()
+        for i in range(21, 24):
+            self.release('v' + str(i), i)
+            self.install()
+        root = (self.root / updater.BACKUP_ROOT).parent
+        self.assertFalse((root / 'previous-3').exists())
+        self.assertEqual((root / 'previous-2/RyzeMP.phar').read_bytes(), b'PHAR-v21')
+        (root / 'previous/RyzeMP.phar').write_bytes(b'corrupt')
+        with self.assertRaisesRegex(updater.UpdateError, 'corrupta'):
+            self.runtime(1)
+        self.assertEqual(self.runtime(2)['release'], 'v21')
+
     def test_upgrade_preserves_data_and_full_previous_installation(self):
         before = self.snapshot()
         state = self.install()

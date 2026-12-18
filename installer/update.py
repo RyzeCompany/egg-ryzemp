@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tarfile
 import urllib.error
 import urllib.request
 import zipfile
@@ -85,6 +86,7 @@ def asset_url(repo, tag, name):
 
 def download(url, destination, limit):
     require(url.startswith(('https://api.github.com/repos/RyzeCompany/',
+                            'https://github.com/pmmp/PHP-Binaries/releases/download/',
                             'https://github.com/RyzeCompany/')),
             'Origen de descarga no permitido.')
     request = urllib.request.Request(url, headers={
@@ -118,7 +120,10 @@ def fetch_json(url, directory, limit=4 * 1024 * 1024):
 
 
 def select_release(channel, directory):
-    require(channel in ('pruebas', 'estable'), 'Canal invalido: usa pruebas o estable.')
+    require(channel in ('pruebas', 'estable', 'desarrollo'), 'Canal invalido: usa pruebas, desarrollo o estable.')
+    development = channel == 'desarrollo'
+    if development:
+        channel = 'pruebas'
     releases = []
     for page in range(1, 6):
         batch = fetch_json(f'https://api.github.com/repos/{MP}/releases?per_page=100&page={page}', directory)
@@ -128,9 +133,16 @@ def select_release(channel, directory):
             break
     else:
         raise UpdateError('Demasiadas releases para seleccionar con seguridad; actualiza el egg.')
+    wanted = os.getenv('RYZEMP_VERSION', 'latest')
+    if wanted != 'latest':
+        token(wanted)
     candidates = []
     for release in releases:
         if release.get('draft') is not False or release.get('prerelease') is not (channel == 'pruebas'):
+            continue
+        if wanted != 'latest' and release.get('tag_name') != wanted:
+            continue
+        if development and not re.search(r'(?:^|[.-])dev(?:[.-]|$)', release['tag_name']):
             continue
         assets = [a for a in release.get('assets', []) if a.get('name') == MANIFEST and a.get('state') == 'uploaded']
         if assets:
@@ -150,6 +162,12 @@ def select_release(channel, directory):
     require(manifest.get('channel') == channel and manifest.get('release') == release['tag_name'],
             'El manifiesto no corresponde al canal/release seleccionado.')
     require(manifest.get('platform') == PLATFORM, 'La release requiere otro PHP o arquitectura; actualiza el egg.')
+    if 'php_runtime' in manifest:
+        package = manifest['php_runtime']
+        require(isinstance(package, dict) and package.get('asset') == 'PHP-8.4-Linux-x86_64-PM5.tar.gz',
+                'Paquete PHP no compatible.')
+        token(package.get('tag'))
+        digest(package.get('sha256'))
     phar, rtc = manifest['phar'], manifest['ryzertc']
     require(isinstance(phar, dict) and isinstance(rtc, dict), 'Requisitos del manifiesto invalidos.')
     token(phar['asset'])
@@ -175,8 +193,9 @@ def select_release(channel, directory):
                 and type(go.get('algorithm')) is int and go['algorithm'] == GO_ALGORITHM
                 and go.get('stage') == 'full',
                 'La version del protocolo/algoritmo Go no coincide con RyzeMP.')
-        # Legacy schema-2 Go metadata is accepted and checked for compatibility,
-        # but the binary itself comes ONLY from RyzeVanillaGen's independent release.
+        if 'repo' in go or 'tag' in go:
+            require(go.get('repo') == GO_REPO, 'Repositorio de Go invalido.')
+            token(go.get('tag'))
     return manifest, {'channel': channel, 'release': release['tag_name'],
         'published_at': release['published_at'], 'release_id': release['id'], 'manifest_sha256': expected[7:]}
 
@@ -302,7 +321,7 @@ def validate(php_dir, phar, runtime, rtc):
 
 
 
-def validate_go_binary(path):
+def validate_go_binary(path, tag=GO_TAG):
     """Reject wrong Go protocol/algorithm before replacing any installed software."""
     require(path.is_file() and not path.is_symlink() and os.access(path, os.X_OK),
             'vanillagen no es un ejecutable valido.')
@@ -312,7 +331,7 @@ def validate_go_binary(path):
     except (OSError, subprocess.TimeoutExpired) as error:
         raise UpdateError(f'vanillagen no pudo verificarse: {error}.') from error
     require(result.returncode == 0 and
-            result.stdout.strip() == f'vanillagen {GO_TAG} protocol {GO_PROTOCOL} algorithm {GO_ALGORITHM}',
+            result.stdout.strip() == f'vanillagen {tag} protocol {GO_PROTOCOL} algorithm {GO_ALGORITHM}',
             'Version del ejecutable Go incompatible; se conserva la instalacion anterior.')
 
 
@@ -373,6 +392,8 @@ def recover(root):
         if (transaction / 'COMMITTED').exists():
             if (transaction / 'old').exists():
                 previous.parent.mkdir(parents=True, exist_ok=True)
+                if backups == BACKUPS and previous.exists() and (transaction / 'old/install.json').exists():
+                    rotate(previous)
                 remove(previous)
                 os.replace(transaction / 'old', previous)
         else:
@@ -419,6 +440,43 @@ def signature(path):
             for p in sorted(path.rglob('*')) if p.is_file() or p.is_symlink()]
 
 
+def rotate(previous):
+    count = int(os.getenv('RYZEMP_BACKUPS', '1'))
+    require(1 <= count <= 5, 'Respaldos fuera de rango.')
+    slots = [previous] + [previous.with_name(f'previous-{n}') for n in range(2, 6)]
+    for slot in slots:
+        require(not slot.is_symlink(), 'Respaldo con enlace.')
+    for slot in slots[count-1:]:
+        remove(slot)
+    for i in range(count - 1, 0, -1):
+        if slots[i-1].exists():
+            os.replace(slots[i-1], slots[i])
+
+
+def restore(root, stage, slot):
+    require(slot in range(1, 6), 'Copia invalida.')
+    source = root / BACKUP_ROOT
+    if slot > 1:
+        source = source.with_name(f'previous-{slot}')
+    require(not source.is_symlink(), 'Copia enlazada.')
+    for name in ('php7', 'ryzertc', 'RyzeMP.phar', 'start-ryzemp.sh', 'install.json', 'vanillagen'):
+        path = source / name
+        require(path.exists() and not path.is_symlink(), f'Copia incompleta: {name}')
+        if path.is_dir():
+            shutil.copytree(path, stage / name, symlinks=True)
+        else:
+            shutil.copy2(path, stage / name)
+    state = json.loads((stage / 'install.json').read_text())
+    phar = stage / 'RyzeMP.phar'
+    binary = stage / 'vanillagen' / GO_FILENAME
+    require(sha(phar) == state['phar']['sha256'] and sha(binary) == state['vanillagen']['sha256'],
+            'Copia corrupta.')
+    validate_go_binary(binary, state['vanillagen']['tag'])
+    validate(stage / 'php7', phar, stage / 'ryzertc', state['ryzertc'])
+    commit(root, tuple(stage / name if name != 'nethernet' else None for name in BACKUPS))
+    return state
+
+
 def commit(root, prepared):
     # A release without Go has no Go directory. None removes a previous binary transactionally.
     if all(signature(root / target) == (signature(source) if source is not None else None)
@@ -446,7 +504,19 @@ def commit(root, prepared):
     return True
 
 
-def update(root, php_dir, startup, channel):
+def php_package(stage, package):
+    archive = stage / 'php.tar.gz'
+    download(asset_url('pmmp/PHP-Binaries', package['tag'], package['asset']), archive, 128 * 1024 * 1024)
+    require(sha(archive) == package['sha256'], 'Paquete PHP corrupto.')
+    destination = stage / 'package'
+    with tarfile.open(archive, 'r:gz') as tar:
+        require(sum(f.size for f in tar) <= 512 * 1024 * 1024, 'Paquete PHP demasiado grande.')
+        tar.extractall(destination, filter='data')
+    return destination / 'bin/php7'
+
+
+def update(root, php_dir, startup, channel, *, runtime=False, rollback=0):
+    require(os.getenv("RYZEMP_BACKUPS", "1") in "1 2 3 4 5".split(), "Respaldos invalidos.")
     root = root.resolve()
     safe_targets(root)
     (root / RUNTIME_ROOT).mkdir(parents=True, exist_ok=True)
@@ -456,48 +526,73 @@ def update(root, php_dir, startup, channel):
         recover(root)
         with tempfile.TemporaryDirectory(prefix='.ryzemp-stage.', dir=root) as temp:
             stage = pathlib.Path(temp)
+            if rollback:
+                require(runtime, 'Restauracion solo en el contenedor de ejecucion.')
+                return restore(root, stage, rollback)
             manifest, state = select_release(channel, stage)
+            state['channel'] = channel
+            package = manifest.get('php_runtime')
+            if package:
+                state['php_runtime'] = package
+            go = {'repo': GO_REPO, 'tag': GO_TAG, 'asset': GO_FILENAME,
+                  'sha256': GO_SHA256, 'protocol': GO_PROTOCOL,
+                  'algorithm': GO_ALGORITHM, 'stage': 'full'}
+            if manifest.get('vanillagen', {}).get('repo') == GO_REPO:
+                go = manifest['vanillagen']
             old = root / STATE_FILE
             if not old.exists():
                 old = root / '.ryzemp-install.json'
             if old.exists():
                 installed = json.loads(old.read_text())
                 if installed.get('channel') == channel:
-                    require((state['published_at'], state['release_id']) >=
-                        (installed['published_at'], installed['release_id']), 'Se rechazo una bajada automatica de version.')
+                    if os.getenv('RYZEMP_VERSION', 'latest') == 'latest':
+                        require((state['published_at'], state['release_id']) >=
+                                (installed['published_at'], installed['release_id']), 'Se rechazo una bajada automatica de version.')
                     if installed.get('release') == state['release']:
                         require(installed['manifest_sha256'] == state['manifest_sha256'],
                                 'La release instalada fue modificada; publica una nueva release.')
+                if runtime:
+                    if not package and 'php_runtime' in installed:
+                        state['php_runtime'] = installed['php_runtime']
+                    if package and os.getenv('RYZEMP_UPDATE_PHP', 'manual') == 'manual':
+                        require(installed.get('php_runtime') == package, 'PHP requiere reinstalacion manual.')
+                    for component, setting in [('ryzertc', 'RTC'), ('vanillagen', 'GO')]:
+                        required = manifest['ryzertc'] if component == 'ryzertc' else go
+                        if os.getenv('RYZEMP_UPDATE_' + setting) == 'manual':
+                            require(installed.get(component) == required, f'{component} requiere reinstalacion manual.')
+                    if (installed.get('manifest_sha256') == state['manifest_sha256']
+                            and installed.get('vanillagen') == go and installed.get('channel') == channel):
+                        print(f"[RyzeMP] {state['release']} ya instalada.", flush=True)
+                        return installed
+                    require(sha(root / 'RyzeMP.phar') == installed['phar']['sha256'], 'PHAR personalizado. Actualizacion omitida.')
+            elif runtime:
+                raise UpdateError('Falta install.json. Reinstala el Egg.')
             print(f"[RyzeMP] Canal {channel}: {state['release']} + RyzeRTC {manifest['ryzertc']['tag']}"
-                  f" + RyzeVanillaGen {GO_TAG} (release independiente)", flush=True)
+                  f" + RyzeVanillaGen {go['tag']} (release independiente)", flush=True)
             phar, rtc = stage / 'RyzeMP.phar', stage / 'runtime.zip'
             download(asset_url(MP, state['release'], manifest['phar']['asset']), phar, 100 * 1024 * 1024)
             require(sha(phar) == manifest['phar']['sha256'], 'SHA-256 del PHAR incorrecto; se conserva la instalacion.')
             native = manifest['ryzertc']
             download(asset_url(RTC, native['tag'], native['asset']), rtc, 100 * 1024 * 1024)
             require(sha(rtc) == native['sha256'], 'SHA-256 de RyzeRTC incorrecto; se conserva la instalacion.')
-            runtime = stage / 'runtime'
-            unpack_runtime(rtc, runtime)
+            if package and (not runtime or installed.get('php_runtime') != package):
+                php_dir = php_package(stage, package)
+            native_dir = stage / 'runtime'
+            unpack_runtime(rtc, native_dir)
             php = stage / 'php7'
             php_bytes = sum(p.stat().st_size for p in php_dir.rglob('*') if p.is_file())
             require_space(stage, php_bytes + 8 * 1024 * 1024, 'preparar PHP')
             shutil.copytree(php_dir, php, symlinks=True)
-            validate(php, phar, runtime, native)
-            # Always provision Go independently of the PHAR release manifest.
-            # Even schema-1 RyzeMP releases receive the verified native binary;
-            # older PHARs can simply ignore the environment variable.
-            go = {'repo': GO_REPO, 'tag': GO_TAG, 'asset': GO_FILENAME,
-                  'sha256': GO_SHA256, 'protocol': GO_PROTOCOL,
-                  'algorithm': GO_ALGORITHM, 'stage': 'full'}
+            validate(php, phar, native_dir, native)
             go_dir = stage / 'vanillagen'
             go_dir.mkdir(mode=0o700)
             binary = go_dir / GO_FILENAME
-            download(asset_url(GO_REPO, GO_TAG, GO_FILENAME), binary, 64 * 1024 * 1024)
-            require(sha(binary) == GO_SHA256,
+            download(asset_url(GO_REPO, go['tag'], GO_FILENAME), binary, 64 * 1024 * 1024)
+            require(sha(binary) == go['sha256'],
                     'SHA-256 de la release oficial RyzeVanillaGen incorrecto; se conserva la instalacion.')
             binary.chmod(0o700)
-            validate_go_binary(binary)
-            (go_dir / 'SHA256SUMS').write_text(GO_SHA256 + '  ' + GO_FILENAME + '\n')
+            validate_go_binary(binary, go['tag'])
+            (go_dir / 'SHA256SUMS').write_text(go['sha256'] + '  ' + GO_FILENAME + '\n')
             (go_dir / 'SHA256SUMS').chmod(0o600)
             # Native RyzeRTC is the sole NetherNet transport. On upgrade any
             # existing Go bridge is moved into the previous-version backup.
@@ -511,11 +606,16 @@ def update(root, php_dir, startup, channel):
             state['vanillagen'] = go
             state_file = stage / 'state.json'
             write_json(state_file, state)
-            changed = commit(root, (start, php, runtime, phar, go_dir, None, state_file))
+            changed = commit(root, (start, php, native_dir, phar, go_dir, None, state_file))
+            if not runtime:
+                for flag in ('pending.json', 'update-paused'):
+                    (root / RUNTIME_ROOT / flag).unlink(missing_ok=True)
+            if runtime and changed and os.getenv('RYZEMP_RECOVERY', 'true') == 'true':
+                write_json(root / RUNTIME_ROOT / 'pending.json', state['release'])
             migrate_legacy_layout(root)
             if changed:
                 print('[RyzeMP] Actualizacion verificada. Copia anterior: bin/ryzemp/backups/previous/', flush=True)
-            print(f'[RyzeMP] RyzeVanillaGen {GO_TAG} instalado externamente y verificado; no depende de un PR.', flush=True)
+            print(f"[RyzeMP] RyzeVanillaGen {go['tag']} verificado.", flush=True)
             return state
 
 
@@ -524,11 +624,13 @@ def main():
     parser.add_argument('--root', type=pathlib.Path, required=True)
     parser.add_argument('--php-dir', type=pathlib.Path, required=True)
     parser.add_argument('--startup', type=pathlib.Path, required=True)
-    parser.add_argument('--channel', default='pruebas', choices=('pruebas', 'estable'))
+    parser.add_argument('--channel', default='pruebas', choices=('pruebas', 'estable', 'desarrollo'))
+    parser.add_argument('--runtime', action='store_true')
+    parser.add_argument('--rollback', type=int, default=0)
     args = parser.parse_args()
     try:
-        update(args.root, args.php_dir, args.startup, args.channel)
-    except (UpdateError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
+        update(args.root, args.php_dir, args.startup, args.channel, runtime=args.runtime, rollback=args.rollback)
+    except (UpdateError, OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, tarfile.TarError) as error:
         print(f'[RyzeMP] Actualizacion detenida: {error}', file=sys.stderr)
         return 1
     return 0
